@@ -1,0 +1,12 @@
+gomuse
+Copyright 2026 Mostafa Khalifa
+
+This product is licensed under the Apache License, Version 2.0.
+See the LICENSE file for the full terms.
+
+The device and viewer layers of gomuse are a Go port of muse-lsl,
+Copyright (c) 2018, authors of muselsl, licensed under the BSD 3-Clause
+License.
+
+The embedded web viewer bundles uPlot, Copyright (c) 2022 Leon Sorokin,
+licensed under the MIT License. See internal/server/web/vendor/uPlot.LICENSE.
