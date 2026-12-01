@@ -15,7 +15,8 @@ import (
 )
 
 // adapter is the process-wide BLE adapter. CoreBluetooth allows only one
-// central manager per process, so this is enabled once and shared.
+// central manager per process, and WinRT's Enable initialises COM for the whole
+// process, so this is enabled once and shared on every platform.
 var (
 	adapter     = bluetooth.DefaultAdapter
 	adapterOnce sync.Once
@@ -31,9 +32,11 @@ func enableAdapter() error {
 type Found struct {
 	// Name is the advertised local name, e.g. "MuseS-1234".
 	Name string
-	// Address on macOS is a CoreBluetooth peripheral UUID, not a MAC address.
-	// It is assigned per-host, so it is stable on this Mac but meaningless
-	// on another one.
+	// Address is the platform's own peripheral identifier, in the text form
+	// parseAddress accepts. On macOS that is a CoreBluetooth peripheral UUID,
+	// not a MAC address: it is assigned per-host, so it is stable on this Mac
+	// but meaningless on another one. On Windows and Linux it is the
+	// headband's Bluetooth MAC address, which is the same on every computer.
 	Address string
 	RSSI    int16
 }
@@ -96,7 +99,8 @@ func Scan(ctx context.Context, timeout time.Duration) ([]Found, error) {
 
 // Config selects a device and the streams to subscribe to.
 type Config struct {
-	// Address is a CoreBluetooth peripheral UUID. If empty, Name is used.
+	// Address is a peripheral address as described by AddressHelp. If empty,
+	// Name is used.
 	Address string
 	// Name matches the advertised local name case-insensitively as a
 	// substring. If both Address and Name are empty, the strongest Muse
@@ -157,7 +161,42 @@ type Client struct {
 	mu       sync.Mutex
 	lastData time.Time
 
+	// Timing bookkeeping: the assemblers of the classic EEG and PPG streams,
+	// the arrival-stamped IMU streams, and a watch for steps of the system
+	// clock. All are read by Timing.
+	assemblers []*assembler
+	imu        map[sample.StreamID]*arrivalStat
+	clock      *clockWatch
+	clockStart time.Time
+
 	closeOnce sync.Once
+}
+
+// Timing reports how each stream's timestamps were produced and any steps of
+// the computer's clock seen so far. It is safe to call while streaming, and
+// meant to be called once more after the run ends, for the manifest.
+func (c *Client) Timing() *Timing {
+	t := &Timing{Streams: []StreamTiming{}, ClockJumps: []ClockJump{}}
+	if c.athena != nil {
+		t.Streams = append(t.Streams, c.athena.timing()...)
+	}
+	for _, a := range c.assemblers {
+		if st, ok := a.timing(); ok {
+			t.Streams = append(t.Streams, st)
+		}
+	}
+	for _, id := range []sample.StreamID{sample.ACC, sample.Gyro} {
+		if a, ok := c.imu[id]; ok {
+			m := sample.MetaFor(id)
+			if st := a.timing(m.Name, m.Rate); st.Samples > 0 {
+				t.Streams = append(t.Streams, st)
+			}
+		}
+	}
+	if c.clock != nil {
+		t.ClockJumps = c.clock.list()
+	}
+	return t
 }
 
 // Streams returns the metadata of the connected headband's streams. It is
@@ -208,6 +247,11 @@ func Connect(ctx context.Context, cfg Config, publish func(sample.Chunk)) (*Clie
 	}
 
 	c := &Client{dev: dev, publish: publish, lastData: time.Now(), warnf: cfg.Warn}
+	c.clockStart = time.Now()
+	c.clock = newClockWatch(c.clockStart, func(j ClockJump) {
+		c.warn(fmt.Sprintf("the computer's clock jumped by %.0f ms during the recording; timestamps after this point are shifted relative to those before it", j.Ms))
+	})
+	c.imu = map[sample.StreamID]*arrivalStat{}
 	if err := c.setup(cfg); err != nil {
 		_ = dev.Disconnect()
 		return nil, err
@@ -218,17 +262,8 @@ func Connect(ctx context.Context, cfg Config, publish func(sample.Chunk)) (*Clie
 // resolveAddress turns a Config into a concrete peripheral address, scanning
 // only when one was not supplied outright.
 func resolveAddress(ctx context.Context, cfg Config) (bluetooth.Address, error) {
-	var addr bluetooth.Address
-
 	if cfg.Address != "" {
-		// Address.Set swallows parse errors, so parse explicitly: a typo
-		// should be an error, not a silent scan for the zero UUID.
-		uuid, err := bluetooth.ParseUUID(cfg.Address)
-		if err != nil {
-			return addr, fmt.Errorf("parse address %q: %w", cfg.Address, err)
-		}
-		addr.UUID = uuid
-		return addr, nil
+		return parseAddress(cfg.Address)
 	}
 
 	timeout := cfg.ScanTimeout
@@ -237,36 +272,37 @@ func resolveAddress(ctx context.Context, cfg Config) (bluetooth.Address, error) 
 	}
 	found, err := Scan(ctx, timeout)
 	if err != nil {
-		return addr, err
+		return bluetooth.Address{}, err
 	}
 	if len(found) == 0 {
-		return addr, errors.New("muse: no headband found (is it powered on?)")
+		return bluetooth.Address{}, errors.New("muse: no headband found (is it powered on?)")
 	}
 
 	if cfg.Name != "" {
 		want := strings.ToLower(cfg.Name)
 		for _, f := range found {
 			if strings.Contains(strings.ToLower(f.Name), want) {
-				return bluetooth.Address{UUID: mustUUID(f.Address)}, nil
+				return scannedAddress(f)
 			}
 		}
 		names := make([]string, len(found))
 		for i, f := range found {
 			names[i] = f.Name
 		}
-		return addr, fmt.Errorf("muse: no headband matching %q; found %s", cfg.Name, strings.Join(names, ", "))
+		return bluetooth.Address{}, fmt.Errorf("muse: no headband matching %q; found %s", cfg.Name, strings.Join(names, ", "))
 	}
-	return bluetooth.Address{UUID: mustUUID(found[0].Address)}, nil
+	return scannedAddress(found[0])
 }
 
-// mustUUID re-parses an address string that came from a scan result, so it is
-// known-good by construction.
-func mustUUID(s string) bluetooth.UUID {
-	u, err := bluetooth.ParseUUID(s)
+// scannedAddress re-parses the address string of a scan result. It was produced
+// by this platform's own Address.String, so a failure means the two halves of
+// the platform layer disagree; report it rather than connect to a zero address.
+func scannedAddress(f Found) (bluetooth.Address, error) {
+	addr, err := parseAddress(f.Address)
 	if err != nil {
-		panic("muse: scan produced an unparseable address: " + s)
+		return bluetooth.Address{}, fmt.Errorf("muse: scan produced an unusable address for %q: %w", f.Name, err)
 	}
-	return u
+	return addr, nil
 }
 
 // setup discovers the Interaxon service, wires up notifications, and starts
@@ -510,6 +546,7 @@ func (c *Client) preset(cfg Config) []byte {
 func (c *Client) subscribeStreams(chars map[string]bluetooth.DeviceCharacteristic, cfg Config) error {
 	if cfg.wants(sample.EEG) {
 		asm := newAssembler(sample.EEG, c.publish, c.touch)
+		c.assemblers = append(c.assemblers, asm)
 		for i, uuid := range EEGChannelUUIDs {
 			ch, ok := chars[uuid]
 			if !ok {
@@ -523,6 +560,7 @@ func (c *Client) subscribeStreams(chars map[string]bluetooth.DeviceCharacteristi
 
 	if cfg.wants(sample.PPG) {
 		asm := newAssembler(sample.PPG, c.publish, c.touch)
+		c.assemblers = append(c.assemblers, asm)
 		for i, uuid := range PPGChannelUUIDs {
 			ch, ok := chars[uuid]
 			if !ok {
@@ -610,6 +648,8 @@ func (c *Client) notifyIMU(
 	}
 	meta := sample.MetaFor(id)
 	period := meta.Period()
+	stat := &arrivalStat{}
+	c.imu[id] = stat
 
 	err := ch.EnableNotifications(func(buf []byte) {
 		_, triples, err := DecodeIMU(buf, scale)
@@ -636,6 +676,9 @@ func (c *Client) notifyIMU(
 				col[i] = t[axis]
 			}
 			data[axis] = col
+		}
+		if n > 0 {
+			stat.add(ts[0], n)
 		}
 		c.publish(sample.Chunk{Stream: id, Timestamps: ts, Data: data})
 	})
@@ -672,6 +715,9 @@ func (c *Client) Run(ctx context.Context) error {
 				return fmt.Errorf("keep-alive: %w", err)
 			}
 		case <-watchdog.C:
+			if c.clock != nil {
+				c.clock.tick(c.clockStart)
+			}
 			c.mu.Lock()
 			idle := time.Since(c.lastData)
 			c.mu.Unlock()
